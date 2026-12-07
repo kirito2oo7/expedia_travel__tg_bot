@@ -3,6 +3,7 @@ import html
 import logging
 import os
 import re
+import sys
 
 import psycopg2
 from psycopg2.extras import RealDictCursor
@@ -29,8 +30,13 @@ from telegram.ext import (
 
 load_dotenv()
 logging.basicConfig(
-    format="%(asctime)s %(name)s %(levelname)s %(message)s", level=logging.INFO
-)
+    level=logging.INFO,
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+    handlers=[
+        logging.FileHandler("bot.log"),
+        logging.StreamHandler(sys.stdout)
+    ]
+    )
 log = logging.getLogger("expedia_bot")
 
 TOKEN = os.getenv("API_KOD3") or os.getenv("BOT_TOKEN", "")
