@@ -3,7 +3,6 @@ import html
 import logging
 import os
 import re
-import sys
 
 import psycopg2
 from psycopg2.extras import RealDictCursor
@@ -30,13 +29,8 @@ from telegram.ext import (
 
 load_dotenv()
 logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
-    handlers=[
-        logging.FileHandler("bot.log"),
-        logging.StreamHandler(sys.stdout)
-    ]
-    )
+    format="%(asctime)s %(name)s %(levelname)s %(message)s", level=logging.INFO
+)
 log = logging.getLogger("expedia_bot")
 
 TOKEN = os.getenv("API_KOD3") or os.getenv("BOT_TOKEN", "")
@@ -60,6 +54,8 @@ BTN = {
 ADMIN_TEXTS = set(BTN.values())
 CANCEL = "❌ Bekor qilish"
 SHARE_PHONE = "📱 Telefon raqamni yuborish"
+STATUS_TXT = {"pending": "⏳ Kutilmoqda", "accepted": "✅ Qabul qilingan", "rejected": "❌ Rad etilgan"}
+STATUS_ICON = {"pending": "⏳", "accepted": "✅", "rejected": "❌"}
 
 HELP_TEXT = (
     "ℹ️ <b>Yordam</b>\n\n"
@@ -103,6 +99,7 @@ CREATE TABLE IF NOT EXISTS registrations(
     created_at TIMESTAMP DEFAULT now(),
     UNIQUE(expedia_id, user_id)
 );
+ALTER TABLE registrations ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'pending';
 """
 
 
@@ -153,14 +150,14 @@ def save_user(u) -> None:
 def list_expedias(only_open: bool = False):
     where = "WHERE e.is_open=1" if only_open else ""
     return q_all(
-        f"SELECT e.*, (SELECT COUNT(*) FROM registrations r WHERE r.expedia_id=e.id) AS cnt "
+        f"SELECT e.*, (SELECT COUNT(*) FROM registrations r WHERE r.expedia_id=e.id AND r.status<>'rejected') AS cnt "
         f"FROM expedias e {where} ORDER BY e.id DESC"
     )
 
 
 def get_expedia(eid: int):
     return q_one(
-        "SELECT e.*, (SELECT COUNT(*) FROM registrations r WHERE r.expedia_id=e.id) AS cnt "
+        "SELECT e.*, (SELECT COUNT(*) FROM registrations r WHERE r.expedia_id=e.id AND r.status<>'rejected') AS cnt "
         "FROM expedias e WHERE e.id=%s",
         (eid,),
     )
@@ -183,7 +180,7 @@ def register(eid: int, user, d: dict):
             )
             if cur.fetchone():
                 return "duplicate", 0
-            cur.execute("SELECT COUNT(*) AS c FROM registrations WHERE expedia_id=%s", (eid,))
+            cur.execute("SELECT COUNT(*) AS c FROM registrations WHERE expedia_id=%s AND status<>'rejected'", (eid,))
             cnt = cur.fetchone()["c"]
             if cnt >= e["max_participants"]:
                 cur.execute("UPDATE expedias SET is_open=0 WHERE id=%s", (eid,))
@@ -201,6 +198,39 @@ def register(eid: int, user, d: dict):
             if cnt + 1 >= e["max_participants"]:
                 cur.execute("UPDATE expedias SET is_open=0 WHERE id=%s", (eid,))
             return "ok", cnt + 1
+    finally:
+        con.close()
+
+
+def set_status(rid: int, new: str):
+    """Accept (add) or reject (remove) a registration. Rejected people free their seat;
+    re-adding is only possible while the expedia still has a free seat."""
+    con = db()
+    try:
+        with con, con.cursor() as cur:
+            cur.execute("SELECT expedia_id FROM registrations WHERE id=%s", (rid,))
+            row = cur.fetchone()
+            if not row:
+                return "missing", None
+            cur.execute("SELECT * FROM expedias WHERE id=%s FOR UPDATE", (row["expedia_id"],))
+            e = cur.fetchone()
+            cur.execute("SELECT * FROM registrations WHERE id=%s", (rid,))
+            r = cur.fetchone()
+            if r["status"] == new:
+                return "same", r
+            if r["status"] == "rejected":
+                cur.execute(
+                    "SELECT COUNT(*) AS c FROM registrations WHERE expedia_id=%s AND status<>'rejected'",
+                    (e["id"],),
+                )
+                cnt = cur.fetchone()["c"]
+                if cnt >= e["max_participants"]:
+                    return "full", r
+                if cnt + 1 >= e["max_participants"]:
+                    cur.execute("UPDATE expedias SET is_open=0 WHERE id=%s", (e["id"],))
+            cur.execute("UPDATE registrations SET status=%s WHERE id=%s", (new, rid))
+            r["status"] = new
+            return "ok", r
     finally:
         con.close()
 
@@ -278,9 +308,24 @@ def info_text(r, number=None) -> str:
     return (
         f"{head}\n"
         f"🆔 Telegram ID: <code>{r['user_id']}</code>\n"
+        f"📌 Holat: {STATUS_TXT[r['status']]}\n"
         f"🎓 {esc(r['education'])}\n"
         f"📞 Telefon (nusxalash uchun bosing): <code>{esc(r['phone'])}</code>"
     )
+
+
+def review_markup(r) -> InlineKeyboardMarkup:
+    rid = r["id"]
+    if r["status"] == "pending":
+        row = [
+            InlineKeyboardButton("✅ Qabul qilish", callback_data=f"adec:{rid}:a"),
+            InlineKeyboardButton("❌ Rad etish", callback_data=f"adec:{rid}:r"),
+        ]
+    elif r["status"] == "accepted":
+        row = [InlineKeyboardButton("❌ Ro'yxatdan chiqarish", callback_data=f"adec:{rid}:r")]
+    else:
+        row = [InlineKeyboardButton("➕ Qayta qo'shish", callback_data=f"adec:{rid}:a")]
+    return InlineKeyboardMarkup([row])
 
 
 async def send_file(bot, chat_id, fid, kind, caption):
@@ -294,7 +339,9 @@ async def send_registration(bot, chat_id, r, number=None):
     await send_file(bot, chat_id, r["front_id"], r["front_kind"], "🪪 Passport — old tomoni")
     await send_file(bot, chat_id, r["back_id"], r["back_kind"], "🪪 Passport — orqa tomoni")
     await send_file(bot, chat_id, r["photo_id"], r["photo_kind"], "🖼 3×4 rasm")
-    await bot.send_message(chat_id, info_text(r, number), parse_mode=ParseMode.HTML)
+    await bot.send_message(
+        chat_id, info_text(r, number), parse_mode=ParseMode.HTML, reply_markup=review_markup(r)
+    )
 
 
 # ----------------------------------------------------------------- user commands
@@ -351,10 +398,15 @@ async def reg_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not e or not e["is_open"] or e["cnt"] >= e["max_participants"]:
         await q.edit_message_text("😔 Bu ekspeditsiyaga qabul yopilgan.")
         return
-    if q_one(
-        "SELECT 1 FROM registrations WHERE expedia_id=%s AND user_id=%s", (eid, q.from_user.id)
-    ):
-        await q.edit_message_text("✅ Siz bu ekspeditsiyaga allaqachon ro'yxatdan o'tgansiz.")
+    prev = q_one(
+        "SELECT status FROM registrations WHERE expedia_id=%s AND user_id=%s", (eid, q.from_user.id)
+    )
+    if prev:
+        await q.edit_message_text(
+            "❌ Arizangiz rad etilgan."
+            if prev["status"] == "rejected"
+            else "✅ Siz bu ekspeditsiyaga allaqachon ro'yxatdan o'tgansiz."
+        )
         return
     context.user_data.clear()
     context.user_data.update({"flow": "front", "exp_id": eid, "data": {}})
@@ -491,7 +543,7 @@ async def admin_action(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     elif text == BTN["stats"]:
         users = q_one("SELECT COUNT(*) c FROM users")["c"]
-        regs = q_one("SELECT COUNT(*) c FROM registrations")["c"]
+        regs = q_one("SELECT COUNT(*) c FROM registrations WHERE status<>'rejected'")["c"]
         lines = [
             "📊 <b>Statistika</b>\n",
             f"👥 Bot foydalanuvchilari: <b>{users}</b>",
@@ -577,9 +629,9 @@ async def admin_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not e:
             await q.edit_message_text("Ekspeditsiya topilmadi.")
             return
-        regs = q_all("SELECT id, full_name FROM registrations WHERE expedia_id=%s ORDER BY id", (arg,))
+        regs = q_all("SELECT id, full_name, status FROM registrations WHERE expedia_id=%s ORDER BY id", (arg,))
         rows = [
-            [InlineKeyboardButton(f"{i}. {r['full_name']}", callback_data=f"auser:{r['id']}")]
+            [InlineKeyboardButton(f"{STATUS_ICON[r['status']]} {i}. {r['full_name']}", callback_data=f"auser:{r['id']}")]
             for i, r in enumerate(regs, 1)
         ]
         if regs:
@@ -650,6 +702,50 @@ async def admin_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await q.edit_message_text("Bekor qilindi.")
 
 
+async def decide(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if not is_admin(q.from_user.id):
+        await q.answer()
+        return
+    _, rid, act = q.data.split(":")
+    new = "accepted" if act == "a" else "rejected"
+    status, r = set_status(int(rid), new)
+
+    if status == "missing":
+        await q.answer("Ariza topilmadi (ekspeditsiya o'chirilgan bo'lishi mumkin).", show_alert=True)
+        return
+    if status == "full":
+        await q.answer("Ekspeditsiya to'lgan, qayta qo'shib bo'lmaydi.", show_alert=True)
+        return
+
+    number = q_one(
+        "SELECT COUNT(*) c FROM registrations WHERE expedia_id=%s AND id<=%s",
+        (r["expedia_id"], r["id"]),
+    )["c"]
+    try:
+        await q.edit_message_text(
+            info_text(r, number), parse_mode=ParseMode.HTML, reply_markup=review_markup(r)
+        )
+    except TelegramError:
+        pass
+    if status == "same":
+        await q.answer("Holat allaqachon shunday.")
+        return
+
+    await q.answer("✅ Qabul qilindi" if new == "accepted" else "❌ Rad etildi")
+    e = get_expedia(r["expedia_id"])
+    name = esc(e["name"]) if e else ""
+    text = (
+        f"🎉 Arizangiz qabul qilindi! Ekspeditsiya: <b>{name}</b>"
+        if new == "accepted"
+        else f"😔 Afsuski, arizangiz rad etildi. Ekspeditsiya: <b>{name}</b>"
+    )
+    try:
+        await context.bot.send_message(r["user_id"], text, parse_mode=ParseMode.HTML)
+    except TelegramError as ex:
+        log.warning("Foydalanuvchiga xabar yuborib bo'lmadi: %s", ex)
+
+
 # ----------------------------------------------------------------- router
 async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.message
@@ -690,6 +786,7 @@ def main():
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_cmd))
     app.add_handler(CallbackQueryHandler(reg_start, pattern=r"^reg:\d+$"))
+    app.add_handler(CallbackQueryHandler(decide, pattern=r"^adec:\d+:[ar]$"))
     app.add_handler(CallbackQueryHandler(reg_confirm, pattern=r"^reg_(ok|redo)$"))
     app.add_handler(
         CallbackQueryHandler(admin_callbacks, pattern=r"^(aopen|auser|aall|adel|adelok|atog|acancel)(:\d+)?$")
